@@ -891,3 +891,50 @@ def test_enable_env_kill_switch_wins(monkeypatch):
 
     assert count == 0
     assert installed == []
+
+
+class _EightBitMLP(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.gate_proj = nn.QuantizedLinear(
+            128, 256, bias=False, group_size=64, bits=8
+        )
+        self.up_proj = nn.QuantizedLinear(128, 256, bias=False, group_size=64, bits=8)
+        self.down_proj = nn.QuantizedLinear(
+            256, 128, bias=False, group_size=64, bits=8
+        )
+
+
+class _EightBitModel(nn.Module):
+    def __init__(self, count):
+        super().__init__()
+        self.layers = [_EightBitMLP() for _ in range(count)]
+
+
+def test_describe_ineligible_quantization_names_the_mismatch():
+    reason = ane_patch.describe_ineligible_quantization(_EightBitModel(2))
+
+    assert "8-bit" in reason
+    assert "4-bit" in reason
+
+
+def test_describe_ineligible_quantization_is_quiet_for_supported_widths():
+    assert ane_patch.describe_ineligible_quantization(_Model(2)) == ""
+
+
+def test_describe_ineligible_quantization_is_quiet_for_other_families():
+    assert ane_patch.describe_ineligible_quantization(SimpleNamespace()) == ""
+
+
+def test_enable_warns_once_when_quantization_blocks_every_mlp(monkeypatch, caplog):
+    monkeypatch.setattr(ane_patch, "_install_dispatch", lambda: True)
+    monkeypatch.setattr(fast, "qwen35_ane_available", lambda: True)
+
+    with caplog.at_level(logging.WARNING):
+        count = ane_patch.enable_qwen35_ane_prefill(
+            _EightBitModel(2), sequence_length=2048
+        )
+
+    assert count == 0
+    assert "8-bit" in caplog.text
+    assert "qwen35_ane_prefill_enabled" in caplog.text

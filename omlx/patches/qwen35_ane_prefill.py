@@ -37,6 +37,10 @@ _ANE_RESIDENT_PROGRAM_LIMIT = 120
 # ~4 GiB device address window, so single-die chips reject two monolithic
 # dual banks; 1 GiB spans keep every create well under the window.
 _ANE_BANK_RETRY_MAX_BYTES = 1 << 30
+# The ANE kernel packs gate/up as a single fixed 4-bit blob, so a checkpoint
+# quantized to any other width has no eligible MLP even though the rest of the
+# family is supported.
+_ANE_MLP_GATE_BITS = frozenset({4})
 
 
 @dataclass(frozen=True)
@@ -163,13 +167,46 @@ def configure_qwen35_ane_prefill_scheduler(
     return True
 
 
+def describe_ineligible_quantization(model: Any) -> str:
+    """Explain why no dense Qwen MLP in ``model`` can use the ANE backend.
+
+    The eager path returns 0 for both unsupported model families and supported
+    families quantized outside the ANE kernel's fixed 4-bit gate/up layout, and
+    those two cases want very different reactions from a caller. Returns an
+    empty string when the reason is not a uniform quantization mismatch.
+    """
+    bit_widths: set[int] = set()
+    saw_mlp = False
+    for module in model.modules() if hasattr(model, "modules") else ():
+        gate = getattr(module, "gate_proj", None)
+        up = getattr(module, "up_proj", None)
+        if gate is None or up is None:
+            continue
+        if not hasattr(module, "down_proj"):
+            continue
+        saw_mlp = True
+        for linear in (gate, up):
+            bits = getattr(linear, "bits", None)
+            if isinstance(bits, int):
+                bit_widths.add(bits)
+    if not saw_mlp or not bit_widths or _ANE_MLP_GATE_BITS & bit_widths:
+        return ""
+    observed = ", ".join(f"{bits}-bit" for bits in sorted(bit_widths))
+    supported = ", ".join(f"{bits}-bit" for bits in sorted(_ANE_MLP_GATE_BITS))
+    return (
+        f"this checkpoint quantizes MLP gate/up projections to {observed}, but "
+        f"the ANE prefill kernel requires {supported}"
+    )
+
+
 def _eligible_pair(mlp: Any) -> bool:
     gate = getattr(mlp, "gate_proj", None)
     up = getattr(mlp, "up_proj", None)
     down = getattr(mlp, "down_proj", None)
     gate_dtype = getattr(getattr(gate, "scales", None), "dtype", None)
-    gate_spec = _affine_spec(gate, gate_dtype, allowed_bits=(4,))
-    up_spec = _affine_spec(up, gate_dtype, allowed_bits=(4,))
+    gate_bits = tuple(sorted(_ANE_MLP_GATE_BITS))
+    gate_spec = _affine_spec(gate, gate_dtype, allowed_bits=gate_bits)
+    up_spec = _affine_spec(up, gate_dtype, allowed_bits=gate_bits)
     down_spec = _affine_spec(
         down,
         getattr(getattr(down, "scales", None), "dtype", None),
@@ -1080,6 +1117,16 @@ def enable_qwen35_ane_prefill(
         candidates.append(module)
         if len(candidates) >= max_layers:
             break
+
+    if not candidates:
+        reason = describe_ineligible_quantization(model)
+        if reason:
+            logger.warning(
+                "Qwen ANE prefill is enabled but inactive: %s. Prefill stays on "
+                "the GPU; disable qwen35_ane_prefill_enabled for this model to "
+                "avoid the private-runtime load cost.",
+                reason,
+            )
 
     banked = _enable_dual_procedure_banks(
         model,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import mlx.nn as nn
 import pytest
 
 from omlx.admin import ane_tuning
@@ -121,3 +122,38 @@ async def test_tuner_keeps_gpu_for_sub_noise_gain(monkeypatch):
     assert run.status == "completed"
     assert run.recommendation["enabled"] is False
     assert run.recommendation["processing_tps"] == 100.0
+
+
+def test_ineligible_message_explains_quantization_mismatch():
+    # Build a real 8-bit MLP so this exercises the actual patches-module
+    # lookup rather than a stand-in that could drift away from it.
+    class _EightBitMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.QuantizedLinear(
+                128, 256, bias=False, group_size=64, bits=8
+            )
+            self.up_proj = nn.QuantizedLinear(
+                128, 256, bias=False, group_size=64, bits=8
+            )
+            self.down_proj = nn.QuantizedLinear(
+                256, 128, bias=False, group_size=64, bits=8
+            )
+
+    class _EightBitModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [_EightBitMLP()]
+
+    message = ane_tuning._ineligible_message(SimpleNamespace(_model=_EightBitModel()))
+
+    assert "8-bit" in message
+    assert "4-bit" in message
+    assert "qwen35_ane_prefill_enabled" in message
+
+
+def test_ineligible_message_falls_back_without_a_model():
+    message = ane_tuning._ineligible_message(SimpleNamespace())
+
+    assert message.startswith("The ANE candidate loaded")
+    assert "qwen35_ane_prefill_enabled" not in message

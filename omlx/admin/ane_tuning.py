@@ -153,6 +153,28 @@ def _ane_is_active(engine: Any) -> bool:
     )
 
 
+def _ineligible_message(engine: Any) -> str:
+    """Say why the ANE candidate compiled nothing, when the reason is knowable."""
+    base = "The ANE candidate loaded, but no eligible Qwen MLP/GDN layers were compiled"
+    model = getattr(engine, "_model", None)
+    if model is None:
+        model = getattr(engine, "_vlm_model", None)
+    if model is None:
+        return base
+    try:
+        from ..patches.qwen35_ane_prefill import describe_ineligible_quantization
+
+        reason = describe_ineligible_quantization(model)
+    except Exception:  # noqa: BLE001 - diagnostics must not mask the real error
+        return base
+    if not reason:
+        return base
+    return (
+        f"{base}: {reason}. ANE tuning cannot help this model — leave "
+        f"qwen35_ane_prefill_enabled off for it."
+    )
+
+
 async def _measure_candidate(
     run: ANETuningRun,
     engine_pool: Any,
@@ -166,9 +188,7 @@ async def _measure_candidate(
         runtime_settings=settings,
     )
     if candidate.enabled and not _ane_is_active(engine):
-        raise RuntimeError(
-            "The ANE candidate loaded, but no eligible Qwen MLP/GDN layers were compiled"
-        )
+        raise RuntimeError(_ineligible_message(engine))
 
     tokenizer = engine.tokenizer
     warmup_length = run.request.sequence_length + 1
